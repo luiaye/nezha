@@ -5,8 +5,12 @@
 # 用法：
 #   curl -fL https://raw.githubusercontent.com/luiaye/nezha/refs/heads/main/upgrade-nezha-agent.sh \
 #     -o /root/upgrade-nezha-agent.sh
-#   systemd-run --unit=nezha-agent-upgrade \
-#     /bin/bash /root/upgrade-nezha-agent.sh [--check] [--force] [vX.Y.Z]
+# 直接运行（自动交给独立 systemd 任务，适用于面板终端）：
+#   bash <(curl -Ls https://raw.githubusercontent.com/luiaye/nezha/refs/heads/main/upgrade-nezha-agent.sh)
+#   bash <(curl -Ls https://raw.githubusercontent.com/luiaye/nezha/refs/heads/main/upgrade-nezha-agent.sh) vX.Y.Z
+#
+# 保存后直接运行：
+#   bash /root/upgrade-nezha-agent.sh [--check] [--force] [vX.Y.Z]
 #
 #   --check   只检查版本，不升级
 #   --force   已是最新时也重新安装
@@ -14,6 +18,8 @@
 #
 # 日志：/var/log/nezha-agent-upgrade.log
 
+# 将完整主体定义为函数：即使来自不可回放的管道，也能导出完整脚本。
+nezha_upgrade_main() {
 set -Eeuo pipefail
 trap '' HUP
 
@@ -90,6 +96,11 @@ on_exit() {
     local status=$?
     trap - EXIT
     rollback "$status"
+    if [[ "${NEZHA_UPGRADE_WORKER:-0}" == 1 &&
+          "${BASH_SOURCE[0]}" == /var/tmp/nezha-agent-upgrade.????????/upgrade.sh ]]; then
+        rm -f -- "${BASH_SOURCE[0]}"
+        rmdir -- "${BASH_SOURCE[0]%/*}" 2>/dev/null || true
+    fi
     exit "$status"
 }
 trap on_exit EXIT
@@ -120,6 +131,41 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# --check 不停止服务，可直接运行。实际变更必须脱离面板终端的 cgroup。
+if [[ "$CHECK_ONLY" -eq 0 && "${NEZHA_UPGRADE_WORKER:-0}" != 1 ]]; then
+    command -v systemd-run >/dev/null 2>&1 || die "缺少 systemd-run"
+    command -v flock >/dev/null 2>&1 || die "缺少 flock"
+    STAGE_DIR="$(mktemp -d /var/tmp/nezha-agent-upgrade.XXXXXXXX)"
+    chmod 0700 "$STAGE_DIR"
+    # 导出已完整解析的函数，不重读 /dev/fd 管道，也不再次下载可能变化的远端内容。
+    if ! { printf '#!/usr/bin/env bash\n'; declare -f nezha_upgrade_main; printf '\nnezha_upgrade_main "$@"\n'; } > "$STAGE_DIR/upgrade.sh" ||
+        ! bash -n "$STAGE_DIR/upgrade.sh"; then
+        rm -rf -- "$STAGE_DIR"
+        die "保存或校验独立任务脚本失败"
+    fi
+    chmod 0700 "$STAGE_DIR/upgrade.sh"
+    RUN_UNIT="nezha-agent-upgrade-${STAGE_DIR##*.}"
+    WORKER_ARGS=()
+    [[ "$FORCE" -eq 0 ]] || WORKER_ARGS+=(--force)
+    [[ -z "$TARGET_TAG" ]] || WORKER_ARGS+=("$TARGET_TAG")
+    if ! systemd-run --collect --unit="$RUN_UNIT" \
+        /usr/bin/env NEZHA_UPGRADE_WORKER=1 \
+        /bin/bash "$STAGE_DIR/upgrade.sh" "${WORKER_ARGS[@]}"; then
+        rm -rf -- "$STAGE_DIR"
+        die "独立升级任务启动失败"
+    fi
+    log "已提交独立任务：${RUN_UNIT}.service（不代表已完成）"
+    log "查看进度：journalctl -fu ${RUN_UNIT}.service"
+    log "替换阶段日志：${UPGRADE_LOG}"
+    exit 0
+fi
+
+if [[ "$CHECK_ONLY" -eq 0 ]]; then
+    command -v flock >/dev/null 2>&1 || die "缺少 flock"
+    exec 9>/run/lock/nezha-agent-upgrade.lock
+    flock -n 9 || die "已有升级或降级任务正在运行，请勿重复提交"
+fi
 
 [[ -x "$BIN_PATH" ]] || die "找不到 agent 二进制：$BIN_PATH"
 
@@ -259,3 +305,6 @@ if systemctl start "$SERVICE"; then
 fi
 
 die "服务启动失败或状态异常"
+}
+
+nezha_upgrade_main "$@"
