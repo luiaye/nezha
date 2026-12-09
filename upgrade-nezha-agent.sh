@@ -14,6 +14,13 @@
 
 set -euo pipefail
 
+# 忽略 SIGHUP (必须放在脚本最开头):
+# 通过哪吒面板终端运行时, 停掉 agent 会导致终端会话断开, 内核会向脚本发 SIGHUP。
+# 如果 trap 设在脱离那一步才生效, 终端断开和 trap 生效之间有个时间窗, 脚本可能在
+# 这个窗口里被 SIGHUP 杀掉 (实测: PTY 关闭后脚本没来得及写日志就死了)。
+# 放在开头则从一开始就忽略 SIGHUP, 没有这个窗口。
+trap '' HUP
+
 AGENT_DIR="/opt/nezha/agent"
 AGENT_BIN="${AGENT_DIR}/nezha-agent"
 SERVICE="nezha-agent"
@@ -22,7 +29,6 @@ REPO="nezhahq/agent"
 CHECK_ONLY=0
 FORCE=0
 TARGET_TAG=""
-ORIG_ARGS=("$@")   # 解析会 shift 掉参数, 先存一份, 脱离终端重跑时要原样传回去
 
 log()  { printf '[+] %s\n' "$*"; }
 warn() { printf '[!] %s\n' "$*" >&2; }
@@ -139,23 +145,20 @@ chmod +x "$NEW_BIN"
 log "新二进制预检通过: v${NEW_VER}"
 
 # ---- 脱离终端 (关键) ----
-# 通过哪吒面板终端运行本脚本时, 停掉 agent 会导致终端会话断开,
-# 脚本若还连在终端上会被一起杀掉, 走不到后面的替换和重启, 探针就一直掉线。
-# 所以在停服务之前, 先把自己用 nohup + setsid 转入后台重跑一次,
-# 输出重定向到日志文件, 后台的副本继续完成替换和重启。
-# 再次执行时带上 NEZHA_UPGRADE_DETACHED=1, 不再重复脱离。
-# 注意: 后台副本会重新下载一次安装包 (约 7MB), 这是刻意为之,
-# 为的是让后台执行和前台执行走同一套流程, 避免两套逻辑不一致。
-if [ -z "${NEZHA_UPGRADE_DETACHED:-}" ]; then
-    UPGRADE_LOG="/var/log/nezha-agent-upgrade.log"
-    export NEZHA_UPGRADE_DETACHED=1
-    nohup setsid "$0" "${ORIG_ARGS[@]}" > "$UPGRADE_LOG" 2>&1 < /dev/null &
-    log "已转入后台执行, 避免面板终端随 agent 停止而中断"
-    log "日志: $UPGRADE_LOG"
-    log "升级完成后 agent 会自动重新上线, 可用以下命令查看进度:"
-    log "  tail -f $UPGRADE_LOG"
-    exit 0
-fi
+# 通过哪吒面板终端运行本脚本时, 停掉 agent 会导致终端会话断开。
+# 如果脚本还连在终端上, 会被 SIGHUP 一起杀掉, 走不到后面的替换和重启, 探针就一直掉线。
+# 做法: 忽略 SIGHUP, 并把输出重定向到日志文件, 然后直接往下继续执行。
+# 注意: 不要用 nohup/setsid 重新执行 "$0" 的方式脱离, 因为 $0 在某些调用方式下
+# (例如通过管道或进程替换运行) 会是 /dev/fd/63 这种无法执行的文件, 导致脱离失败
+# (实测报错: setsid: failed to execute /dev/fd/63: Permission denied)。
+UPGRADE_LOG="/var/log/nezha-agent-upgrade.log"
+log "继续执行, 输出转到日志: $UPGRADE_LOG (终端断开也不影响)"
+{
+    echo "[+] 当前版本: v${CURRENT_VER} (架构: ${ARCH})"
+    echo "[+] 目标版本: ${TARGET_TAG}"
+    echo "[+] 继续执行, 终端断开也不影响"
+} >> "$UPGRADE_LOG"
+exec >> "$UPGRADE_LOG" 2>&1 < /dev/null
 
 # ---- 备份、停服务、替换、启动 ----
 BACKUP="${AGENT_BIN}.bak-$(date +%Y%m%d%H%M%S)"
